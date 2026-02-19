@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -48,10 +49,20 @@ type relay struct {
 type node struct {
 	cluster string
 	host    string
+	nodeID  string
 	ns      string
 	pod     string
 	cn      string
 	img     string
+	id      string
+	labels  string
+	owner   owner
+}
+
+type owner struct {
+	ref  string
+	name string
+	ns   string
 }
 
 type procSpec struct {
@@ -74,8 +85,12 @@ type logSpec struct {
 	typ    string
 	op     string
 	src    string
+	parent string
+	proc   string
 	res    string
 	data   string
+	cwd    string
+	tty    string
 	result string
 }
 
@@ -83,50 +98,98 @@ var nodes = []node{
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-a",
 		ns:      "accuknox-postgresql",
 		pod:     "postgres-postgres-xkcm-0",
 		cn:      "database",
 		img:     "docker.io/percona/percona-postgresql-operator:2.5.0",
+		id:      "cid-postgres-postgres-xkcm-0",
+		labels:  "app=postgres",
+		owner: owner{
+			ref:  "StatefulSet",
+			name: "postgres-postgres-xkcm",
+			ns:   "accuknox-postgresql",
+		},
 	},
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-b",
 		ns:      "accuknox-vault",
 		pod:     "accuknox-vault-0",
 		cn:      "vault",
 		img:     "docker.io/hashicorp/vault:1.12.1",
+		id:      "cid-accuknox-vault-0",
+		labels:  "app=vault",
+		owner: owner{
+			ref:  "StatefulSet",
+			name: "accuknox-vault",
+			ns:   "accuknox-vault",
+		},
 	},
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-c",
 		ns:      "accuknox-divy",
 		pod:     "celery-7f9b5bbf5f-qsplk",
 		cn:      "celery-worker",
 		img:     "956994857092.dkr.ecr.us-east-2.amazonaws.com/divy-backend:v3.3.25",
+		id:      "cid-celery-7f9b5bbf5f-qsplk",
+		labels:  "app=celery-worker",
+		owner: owner{
+			ref:  "Deployment",
+			name: "celery",
+			ns:   "accuknox-divy",
+		},
 	},
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-d",
 		ns:      "accuknox-minio",
 		pod:     "minio-647777bfb7-bb8vb",
 		cn:      "minio",
 		img:     "quay.io/minio/minio:latest",
+		id:      "cid-minio-647777bfb7-bb8vb",
+		labels:  "app=minio",
+		owner: owner{
+			ref:  "Deployment",
+			name: "minio",
+			ns:   "accuknox-minio",
+		},
 	},
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-e",
 		ns:      "redis",
 		pod:     "redis-master-0",
 		cn:      "redis",
 		img:     "public.ecr.aws/k9v9d5v2/redis:7.4.1-debian-12-r3",
+		id:      "cid-redis-master-0",
+		labels:  "app=redis",
+		owner: owner{
+			ref:  "StatefulSet",
+			name: "redis-master",
+			ns:   "redis",
+		},
 	},
 	{
 		cluster: "benchmarker",
 		host:    "stressed-host",
+		nodeID:  "node-stressed-host-f",
 		ns:      "accuknox-ui",
 		pod:     "frontend-server-7675987d74-hxwkp",
 		cn:      "frontend-server",
 		img:     "docker.io/library/nginx:latest",
+		id:      "cid-frontend-server-7675987d74-hxwkp",
+		labels:  "app=frontend-server",
+		owner: owner{
+			ref:  "Deployment",
+			name: "frontend-server",
+			ns:   "accuknox-ui",
+		},
 	},
 }
 
@@ -228,32 +291,44 @@ var fileLogSpecs = []logSpec{
 		typ:    "ContainerLog",
 		op:     "File",
 		src:    "/bin/vault",
+		parent: "/usr/sbin/vault",
+		proc:   "/bin/vault",
 		res:    "/vault/data/sys/token/id/_*.temp",
-		data:   "action=Allow file_write vault_token_cache",
+		data:   "syscall=openat flags=O_WRONLY action=Allow",
+		cwd:    "/vault",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "File",
 		src:    "/usr/bin/pgbackrest",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/pgbackrest",
 		res:    "/pgdata/pg16/global/pg_control",
-		data:   "action=Allow file_read postgres_control",
+		data:   "syscall=openat flags=O_RDONLY action=Allow",
+		cwd:    "/pgdata",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "File",
 		src:    "/usr/bin/pgbackrest",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/pgbackrest",
 		res:    "/pgdata/pgbackrest-spool/archive/db/out/*.ok",
-		data:   "action=Allow file_write pgbackrest_spool",
+		data:   "syscall=openat flags=O_WRONLY action=Allow",
+		cwd:    "/pgdata",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "File",
 		src:    "/usr/bin/pgbackrest",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/pgbackrest",
 		res:    "/proc/benchmarker/fd",
-		data:   "action=Allow file_open proc_fd",
+		data:   "syscall=openat flags=O_RDONLY action=Allow",
+		cwd:    "/",
 		result: "Passed",
 	},
 }
@@ -263,24 +338,33 @@ var netLogSpecs = []logSpec{
 		typ:    "ContainerLog",
 		op:     "Network",
 		src:    "/usr/bin/python3.8",
-		res:    "egress svc/minio-service:9000 proto=TCP",
-		data:   "action=Allow nw_type=egress dest_ns=accuknox-minio",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/python3.8",
+		res:    "remoteip=10.0.12.42 port=9000 protocol=TCP",
+		data:   "kprobe=tcp_connect domain=AF_INET action=Allow nw_type=egress dest_ns=accuknox-minio",
+		cwd:    "/app",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "Network",
 		src:    "/usr/bin/minio",
-		res:    "ingress deployment/celery:9000 proto=TCPv6",
-		data:   "action=Allow nw_type=ingress src_ns=accuknox-divy",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/minio",
+		res:    "remoteip=2001:db8::42 port=9000 protocol=TCPv6",
+		data:   "kprobe=tcp_accept domain=AF_INET6 action=Allow nw_type=ingress src_ns=accuknox-divy",
+		cwd:    "/data",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "Network",
 		src:    "/usr/sbin/nginx",
-		res:    "ingress deployment/istio-ingressgateway:80 proto=TCP",
-		data:   "action=Allow nw_type=ingress dest_ns=istio-system",
+		parent: "/usr/sbin/nginx",
+		proc:   "/usr/sbin/nginx",
+		res:    "remoteip=192.0.2.15 port=80 protocol=TCP",
+		data:   "kprobe=tcp_accept domain=AF_INET action=Allow nw_type=ingress dest_ns=istio-system",
+		cwd:    "/etc/nginx",
 		result: "Passed",
 	},
 }
@@ -289,17 +373,23 @@ var procLogSpecs = []logSpec{
 	{
 		typ:    "ContainerLog",
 		op:     "Process",
-		src:    "",
+		src:    "/usr/sbin/redis-server",
+		parent: "/usr/sbin/redis-server",
+		proc:   "/usr/bin/awk",
 		res:    "/usr/bin/awk",
-		data:   "action=Allow process_exec redis_aux",
+		data:   "syscall=execve action=Allow",
+		cwd:    "/data",
 		result: "Passed",
 	},
 	{
 		typ:    "ContainerLog",
 		op:     "Process",
 		src:    "/usr/bin/bash",
+		parent: "/usr/bin/bash",
+		proc:   "/usr/bin/awk",
 		res:    "/usr/bin/awk",
-		data:   "action=Allow process_exec shell_pipeline",
+		data:   "syscall=execve action=Allow",
+		cwd:    "/tmp",
 		result: "Passed",
 	},
 }
@@ -589,15 +679,23 @@ func (s *relay) nextAlert(seq int64) *pb.Alert {
 	n := nodes[perm(seq, 3, len(nodes))]
 	p := alertSpecs[perm(seq, 5, len(alertSpecs))]
 	now := time.Now().UTC()
+	ts := now.Unix()
 
 	a := &pb.Alert{}
-	a.Timestamp = now.UnixNano()
+	a.Timestamp = ts
 	a.UpdatedTime = now.Format(time.RFC3339Nano)
 	a.Type = "MatchedPolicy"
 	a.ClusterName = n.cluster
 	a.HostName = n.host
 	a.NamespaceName = n.ns
+	a.Owner = &pb.Podowner{
+		Ref:       n.owner.ref,
+		Name:      n.owner.name,
+		Namespace: n.owner.ns,
+	}
 	a.PodName = n.pod
+	a.Labels = n.labels
+	a.ContainerID = n.id
 	a.ContainerName = n.cn
 	a.ContainerImage = n.img
 	a.PolicyName = p.policy
@@ -613,30 +711,66 @@ func (s *relay) nextAlert(seq int64) *pb.Alert {
 	a.Action = p.action
 	a.Result = p.result
 	a.Cwd = p.cwd
+	a.EventData = map[string]string{
+		"action":      p.action,
+		"enforcer":    p.enforcer,
+		"message":     p.msg,
+		"policy_name": p.policy,
+		"severity":    p.severity,
+		"tags":        p.tags,
+	}
 	return a
 }
 
 func (s *relay) nextLog(seq int64) *pb.Log {
 	n := nodes[perm(seq, 7, len(nodes))]
 	now := time.Now().UTC()
+	ts := now.Unix()
 	sp := nextLogSpec(seq)
 
 	l := &pb.Log{}
-	l.Timestamp = now.UnixNano()
+	l.Timestamp = ts
 	l.UpdatedTime = now.Format(time.RFC3339Nano)
 	l.ClusterName = n.cluster
 	l.HostName = n.host
+	l.NodeID = n.nodeID
 	l.NamespaceName = n.ns
+	l.Owner = &pb.Podowner{
+		Ref:       n.owner.ref,
+		Name:      n.owner.name,
+		Namespace: n.owner.ns,
+	}
 	l.PodName = n.pod
+	l.Labels = n.labels
+	l.ContainerID = n.id
 	l.ContainerName = n.cn
 	l.ContainerImage = n.img
-	l.ProcessName = n.cn
+	l.ParentProcessName = sp.parent
+	if sp.proc != "" {
+		l.ProcessName = sp.proc
+	} else if sp.src != "" {
+		l.ProcessName = sp.src
+	} else {
+		l.ProcessName = n.cn
+	}
+	l.HostPPID = 1
+	l.HostPID = int32(2000 + (seq % 20000))
+	l.PPID = int32(100 + (seq % 200))
+	l.PID = int32(1000 + (seq % 20000))
+	l.UID = int32(1000 + (seq % 2000))
 	l.Type = sp.typ
 	l.Source = sp.src
 	l.Operation = sp.op
-	l.Resource = fmt.Sprintf("%s seq=%d", sp.res, seq)
-	l.Data = fmt.Sprintf("%s ts=%d", sp.data, now.Unix())
+	l.Resource = sp.res
+	l.Data = sp.data
+	l.Cwd = sp.cwd
+	l.TTY = sp.tty
 	l.Result = sp.result
+	l.EventData = mergeEventData(sp.op, l.Data, l.Resource)
+	l.ExecEvent = &pb.ExecEvent{
+		ExecID:         fmt.Sprintf("exec-%d", seq),
+		ExecutableName: l.ProcessName,
+	}
 	return l
 }
 
@@ -660,4 +794,41 @@ func nextLogSpec(seq int64) logSpec {
 		return netLogSpecs[perm(seq, 17, len(netLogSpecs))]
 	}
 	return procLogSpecs[perm(seq, 19, len(procLogSpecs))]
+}
+
+func mergeEventData(op, data, res string) map[string]string {
+	merged := parseDataString(data)
+	if op != "Network" || res == "" {
+		return merged
+	}
+	if merged == nil {
+		return parseDataString(res)
+	}
+	for k, v := range parseDataString(res) {
+		merged[k] = v
+	}
+	return merged
+}
+
+func parseDataString(data string) map[string]string {
+	if data == "" {
+		return nil
+	}
+
+	result := make(map[string]string)
+	for _, pair := range strings.Fields(data) {
+		if !strings.Contains(pair, "=") {
+			continue
+		}
+		parts := strings.SplitN(pair, "=", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		key := parts[0]
+		if len(key) > 0 {
+			key = strings.ToUpper(key[:1]) + key[1:]
+		}
+		result[key] = parts[1]
+	}
+	return result
 }
